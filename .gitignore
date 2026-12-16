@@ -1,0 +1,7 @@
+dist/
+*.exe
+*.tmp.exe
+installer-win/.last_build_inputs.sha256
+runacast-audio/target/
+.DS_Store
+Thumbs.db

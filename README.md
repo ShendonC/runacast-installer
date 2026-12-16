@@ -34,6 +34,14 @@ The compiled executable is generated at `runacast-audio\target\release\runacast-
 
 ---
 
+## Uninstalling
+
+- **GUI:** Run `RunaCast-Instalador.exe` and click **Desinstalar** (Uninstall) to cleanly remove the RunaCast plugin, Vencord patch, and optional startup entry while restoring vanilla Discord/Vesktop.
+- **CLI:** Run `RunaCast-Instalador.exe --uninstall`.
+- `runacast-audio.exe` is a standalone portable helper with no registry entries or background services; removing the RunaCast plugin directory removes it completely.
+
+---
+
 ## Code Signing Policy
 
 Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).

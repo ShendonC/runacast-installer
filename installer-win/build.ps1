@@ -20,7 +20,7 @@ if (-not (Test-Path -LiteralPath $csc -PathType Leaf)) {
 }
 
 $icoPath = Join-Path $scriptDir "runacast.ico"
-# Generate clean crisp 64x64 + 32x32 RunaCast cat-ear .ico via System.Drawing if missing
+# Generate clean 64x64 fallback PNG-in-ICO RunaCast cat-ear .ico via System.Drawing if missing
 if (-not (Test-Path -LiteralPath $icoPath -PathType Leaf)) {
     Add-Type -AssemblyName System.Drawing
     $bmp = New-Object System.Drawing.Bitmap 64, 64

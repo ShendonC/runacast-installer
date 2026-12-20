@@ -25,6 +25,23 @@ namespace RunaCastInstaller
         [DllImport("user32.dll")]
         internal static extern bool SetProcessDPIAware();
 
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+
+        internal static void TryEnablePerMonitorV2Dpi()
+        {
+            try
+            {
+                // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (HANDLE)-4
+                if (SetProcessDpiAwarenessContext(new IntPtr(-4)))
+                {
+                    return;
+                }
+            }
+            catch { }
+            try { SetProcessDPIAware(); } catch { }
+        }
+
         [DllImport("dwmapi.dll")]
         internal static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
@@ -97,22 +114,68 @@ namespace RunaCastInstaller
 
         internal static void MoveFileWithRetry(string source, string destination, int attempts = 8)
         {
+            string backup = destination + ".runacast.bak";
             for (int i = 1; i <= attempts; i++)
             {
+                bool movedOld = false;
                 try
                 {
+                    if (!File.Exists(source))
+                        throw new FileNotFoundException("Arquivo de origem nao encontrado.", source);
+
                     if (File.Exists(destination))
                     {
-                        File.Delete(destination);
+                        if (File.Exists(backup))
+                        {
+                            try { File.Delete(backup); } catch { }
+                        }
+                        File.Move(destination, backup);
+                        movedOld = true;
                     }
+
                     File.Move(source, destination);
+
+                    if (movedOld && File.Exists(backup))
+                    {
+                        try { File.Delete(backup); } catch { }
+                    }
                     return;
                 }
                 catch
                 {
+                    if (movedOld && !File.Exists(destination) && File.Exists(backup))
+                    {
+                        try { File.Move(backup, destination); } catch { }
+                    }
                     if (i >= attempts) throw;
                     Thread.Sleep(350);
                 }
+            }
+        }
+
+        internal static void CopyFileAtomicWithRetry(string source, string destination, int attempts = 8)
+        {
+            string tmp = destination + ".runacast.tmp";
+            try
+            {
+                for (int i = 1; i <= attempts; i++)
+                {
+                    try
+                    {
+                        File.Copy(source, tmp, true);
+                        break;
+                    }
+                    catch
+                    {
+                        if (i >= attempts) throw;
+                        Thread.Sleep(350);
+                    }
+                }
+                MoveFileWithRetry(tmp, destination, attempts);
+            }
+            finally
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
             }
         }
 
@@ -376,19 +439,22 @@ namespace RunaCastInstaller
                 try
                 {
                     string oaSource = null;
-                    if (!string.IsNullOrEmpty(openAsarCachePath) && IsValidAsar(openAsarCachePath) && IsOpenAsar(openAsarCachePath))
+                    if (!string.IsNullOrEmpty(openAsarCachePath) && IsValidOpenAsarPackage(openAsarCachePath))
                     {
                         oaSource = openAsarCachePath;
                     }
                     else
                     {
-                        log("Baixando OpenAsar opcional...");
-                        using (var wc = InstallerCore.CreateWebClient(25000))
+                        log("Baixando OpenAsar opcional (validando host, tamanho e estrutura ASAR)...");
+                        InstallerCore.DownloadFileWithAllowlist(
+                            "https://github.com/GooseMod/OpenAsar/releases/download/nightly/app.asar",
+                            oaTmp,
+                            25000,
+                            512 * 1024);
+                        if (IsValidOpenAsarPackage(oaTmp))
                         {
-                            wc.DownloadFile("https://github.com/GooseMod/OpenAsar/releases/download/nightly/app.asar", oaTmp);
-                        }
-                        if (IsValidAsar(oaTmp) && IsOpenAsar(oaTmp))
-                        {
+                            string oaSha = InstallerCore.ComputeSha256(oaTmp);
+                            log("OpenAsar validado (SHA-256: " + oaSha.Substring(0, 16) + "...).");
                             if (!string.IsNullOrEmpty(openAsarCachePath))
                             {
                                 try { File.Copy(oaTmp, openAsarCachePath, true); } catch { }
@@ -433,6 +499,26 @@ namespace RunaCastInstaller
 
             if (!IsVencordPatched(appDir))
                 throw new InvalidOperationException("Verificacao final do patch Vencord falhou em " + resDir);
+        }
+
+        internal static bool IsValidOpenAsarPackage(string path)
+        {
+            if (!IsValidAsar(path) || !IsOpenAsar(path)) return false;
+            try
+            {
+                byte[] bytes = File.ReadAllBytes(path);
+                if (bytes.Length < 24 || bytes.Length >= 524288) return false;
+                uint pickleSize = BitConverter.ToUInt32(bytes, 4);
+                uint headerStrLen = BitConverter.ToUInt32(bytes, 12);
+                if (headerStrLen < 12 || headerStrLen > 262144) return false;
+                if (16L + headerStrLen > bytes.Length) return false;
+                if (pickleSize < headerStrLen + 4) return false;
+                string headerJson = Encoding.UTF8.GetString(bytes, 16, (int)headerStrLen);
+                var js = new JavaScriptSerializer();
+                var parsed = js.Deserialize<Dictionary<string, object>>(headerJson);
+                return parsed != null && parsed.ContainsKey("files");
+            }
+            catch { return false; }
         }
 
         internal static bool UninstallVencordPatch(string appDir, Action<string> log)
@@ -517,9 +603,38 @@ namespace RunaCastInstaller
 
     internal static class InstallerCore
     {
-        internal const string InstallerVersion = "2.2.0";
+        internal const string InstallerVersion = "2.3.0";
         private const string RunRegPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string BootGuardRegName = "RunaCastGuard";
+        private const long MaxZipEntryBytes = 32L * 1024 * 1024;
+        private const long MaxZipTotalBytes = 64L * 1024 * 1024;
+        private static readonly HashSet<string> AllowedUpdateExactHosts = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "runacast.pages.dev",
+            "github.com",
+            "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
+            "codeload.github.com"
+        };
+        private static readonly string[] AllowedUpdateHostSuffixes = new[]
+        {
+            ".r2.cloudflarestorage.com",
+            ".githubusercontent.com"
+        };
+        private static readonly HashSet<string> AllowedZipEntryNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "patcher.js",
+            "preload.js",
+            "renderer.js",
+            "renderer.css",
+            "vencordDesktopMain.js",
+            "vencordDesktopPreload.js",
+            "vencordDesktopRenderer.js",
+            "vencordDesktopRenderer.css",
+            "runacast-audio.exe",
+            "runacast-video.exe",
+            "RunaMidnight24.theme.css"
+        };
 
         static InstallerCore()
         {
@@ -532,6 +647,120 @@ namespace RunaCastInstaller
             {
                 try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; } catch { }
             }
+        }
+
+        internal static bool IsAllowedUpdateHost(string host)
+        {
+            string h = (host ?? "").Trim().TrimEnd('.').ToLowerInvariant();
+            if (string.IsNullOrEmpty(h)) return false;
+            IPAddress parsedIp;
+            if (IPAddress.TryParse(h, out parsedIp) || h.Contains(":") || h.StartsWith("["))
+                return false;
+            if (AllowedUpdateExactHosts.Contains(h)) return true;
+            foreach (string suffix in AllowedUpdateHostSuffixes)
+            {
+                if (h.EndsWith(suffix, StringComparison.OrdinalIgnoreCase) && h.Length > suffix.Length)
+                    return true;
+            }
+            return false;
+        }
+
+        internal static Uri ValidateAllowedHttpsUri(string rawUrl)
+        {
+            Uri uri;
+            if (!Uri.TryCreate((rawUrl ?? "").Trim(), UriKind.Absolute, out uri))
+                throw new InvalidOperationException("URL invalida: " + rawUrl);
+            if (!string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Apenas HTTPS e permitido para downloads.");
+            if (!string.IsNullOrEmpty(uri.UserInfo))
+                throw new InvalidOperationException("URLs com credenciais embutidas nao sao permitidas.");
+            if (!IsAllowedUpdateHost(uri.Host))
+                throw new InvalidOperationException("Host nao autorizado para download: " + uri.Host);
+            return uri;
+        }
+
+        private static byte[] DownloadBytesWithAllowlist(string rawUrl, int timeoutMs, long maxBytes, int maxRedirects = 5)
+        {
+            Uri current = ValidateAllowedHttpsUri(rawUrl);
+            for (int hop = 0; hop <= maxRedirects; hop++)
+            {
+                var req = (HttpWebRequest)WebRequest.Create(current);
+                req.Method = "GET";
+                req.AllowAutoRedirect = false;
+                req.Timeout = timeoutMs;
+                req.ReadWriteTimeout = timeoutMs;
+                req.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
+                req.UserAgent = "RunaCast-Universal-Installer/" + InstallerVersion;
+                req.Headers.Add("Cache-Control", "no-cache");
+
+                HttpWebResponse resp = null;
+                try
+                {
+                    try
+                    {
+                        resp = (HttpWebResponse)req.GetResponse();
+                    }
+                    catch (WebException wex)
+                    {
+                        resp = wex.Response as HttpWebResponse;
+                        if (resp == null) throw;
+                    }
+
+                    int code = (int)resp.StatusCode;
+                    if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308)
+                    {
+                        string loc = resp.Headers["Location"];
+                        if (string.IsNullOrEmpty(loc) || hop >= maxRedirects)
+                            throw new InvalidOperationException("Redirecionamento HTTP invalido ou excessivo.");
+                        Uri nextUri;
+                        if (!Uri.TryCreate(current, loc, out nextUri))
+                            throw new InvalidOperationException("URL de redirecionamento invalida.");
+                        current = ValidateAllowedHttpsUri(nextUri.AbsoluteUri);
+                        continue;
+                    }
+
+                    if (code < 200 || code >= 300)
+                        throw new InvalidOperationException("Servidor retornou HTTP " + code + ".");
+
+                    if (resp.ContentLength > 0 && resp.ContentLength > maxBytes)
+                        throw new InvalidOperationException("Download excedeu o limite maximo seguro (" + maxBytes + " bytes).");
+
+                    using (var stream = resp.GetResponseStream())
+                    using (var ms = new MemoryStream())
+                    {
+                        if (stream == null)
+                            throw new InvalidOperationException("Resposta HTTP vazia.");
+                        byte[] buf = new byte[16384];
+                        long total = 0;
+                        int read;
+                        while ((read = stream.Read(buf, 0, buf.Length)) > 0)
+                        {
+                            total += read;
+                            if (total > maxBytes)
+                                throw new InvalidOperationException("Download excedeu o limite maximo seguro (" + maxBytes + " bytes).");
+                            ms.Write(buf, 0, read);
+                        }
+                        return ms.ToArray();
+                    }
+                }
+                finally
+                {
+                    if (resp != null) resp.Dispose();
+                }
+            }
+            throw new InvalidOperationException("Limite de redirecionamentos excedido.");
+        }
+
+        internal static string DownloadStringWithAllowlist(string rawUrl, int timeoutMs, long maxBytes = 512 * 1024)
+        {
+            byte[] data = DownloadBytesWithAllowlist(rawUrl, timeoutMs, maxBytes);
+            return Encoding.UTF8.GetString(data);
+        }
+
+        internal static void DownloadFileWithAllowlist(string rawUrl, string destPath, int timeoutMs, long maxBytes = 32L * 1024 * 1024)
+        {
+            byte[] data = DownloadBytesWithAllowlist(rawUrl, timeoutMs, maxBytes);
+            File.WriteAllBytes(destPath, data);
         }
 
         internal static TimeoutWebClient CreateWebClient(int timeoutMs)
@@ -561,7 +790,11 @@ namespace RunaCastInstaller
                 })
                 .ThenByDescending(di => di.LastWriteTimeUtc)
                 .Select(di => di.FullName)
-                .FirstOrDefault();
+                .FirstOrDefault(dir =>
+                {
+                    string res = Path.Combine(dir, "resources");
+                    return File.Exists(Path.Combine(res, "app.asar")) || File.Exists(Path.Combine(res, "_app.asar"));
+                });
         }
 
         internal static List<DetectedClient> DetectAllClients(IEnumerable<string> extraCustomPaths = null)
@@ -710,31 +943,30 @@ namespace RunaCastInstaller
 
         internal static RemoteManifest FetchRemoteManifest(string baseUrl)
         {
-            string url = baseUrl.Trim().TrimEnd('/') + "/latest.json";
-            using (var wc = CreateWebClient(20000))
+            string normalized = (baseUrl ?? "").Trim().TrimEnd('/');
+            ValidateAllowedHttpsUri(normalized);
+            string url = normalized + "/latest.json";
+            string raw = DownloadStringWithAllowlist(url, 20000, 512 * 1024);
+            var js = new JavaScriptSerializer();
+            var dict = js.Deserialize<Dictionary<string, object>>(raw);
+            if (dict == null) throw new InvalidOperationException("Manifesto remoto invalido.");
+
+            string sha = GetDictStr(dict, "zipSha256").Trim().ToLowerInvariant();
+            if (!Regex.IsMatch(sha, "^[a-f0-9]{64}$"))
+                throw new InvalidOperationException("Manifesto remoto sem hash SHA-256 valido.");
+
+            long sz = 0;
+            if (dict.ContainsKey("zipSize") && dict["zipSize"] != null)
+                long.TryParse(dict["zipSize"].ToString(), out sz);
+
+            return new RemoteManifest
             {
-                string raw = wc.DownloadString(url);
-                var js = new JavaScriptSerializer();
-                var dict = js.Deserialize<Dictionary<string, object>>(raw);
-                if (dict == null) throw new InvalidOperationException("Manifesto remoto invalido.");
-
-                string sha = GetDictStr(dict, "zipSha256").Trim().ToLowerInvariant();
-                if (!Regex.IsMatch(sha, "^[a-f0-9]{64}$"))
-                    throw new InvalidOperationException("Manifesto remoto sem hash SHA-256 valido.");
-
-                long sz = 0;
-                if (dict.ContainsKey("zipSize") && dict["zipSize"] != null)
-                    long.TryParse(dict["zipSize"].ToString(), out sz);
-
-                return new RemoteManifest
-                {
-                    Version = GetDictStr(dict, "version").Trim(),
-                    VencordVersion = GetDictStr(dict, "vencordVersion").Trim(),
-                    Notes = GetDictStr(dict, "notes").Trim(),
-                    ZipSha256 = sha,
-                    ZipSize = sz
-                };
-            }
+                Version = GetDictStr(dict, "version").Trim(),
+                VencordVersion = GetDictStr(dict, "vencordVersion").Trim(),
+                Notes = GetDictStr(dict, "notes").Trim(),
+                ZipSha256 = sha,
+                ZipSize = sz
+            };
         }
 
         private static string GetDictStr(Dictionary<string, object> dict, string key)
@@ -758,7 +990,7 @@ namespace RunaCastInstaller
         private static HashSet<string> CloseTargetProcesses(List<DetectedClient> clients, Action<string> log)
         {
             var running = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var procNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "runacast-audio" };
+            var procNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "runacast-audio", "runacast-video" };
             foreach (var c in clients)
             {
                 if (!string.IsNullOrEmpty(c.ProcessName)) procNames.Add(c.ProcessName);
@@ -847,10 +1079,7 @@ namespace RunaCastInstaller
                 string extractDir = Path.Combine(tempRoot, "extracted");
                 Directory.CreateDirectory(extractDir);
 
-                using (var wc = CreateWebClient(90000))
-                {
-                    wc.DownloadFile(opts.BaseUrl.Trim().TrimEnd('/') + "/download", zipPath);
-                }
+                DownloadFileWithAllowlist(opts.BaseUrl.Trim().TrimEnd('/') + "/download", zipPath, 90000, 32L * 1024 * 1024);
 
                 progress(38, "Validando integridade SHA-256...");
                 string actualSha = ComputeSha256(zipPath);
@@ -860,18 +1089,43 @@ namespace RunaCastInstaller
                 }
                 log("SHA-256 verificado com sucesso: " + actualSha.Substring(0, 16) + "...");
 
-                // Safe zip extraction (flat into extractDir, rejecting path traversal)
+                // Safe allowlisted zip extraction with aggregate + per-entry byte caps (anti zip-bomb)
+                long totalExtractedBytes = 0;
+                var seenZipNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 using (var archive = ZipFile.OpenRead(zipPath))
                 {
                     foreach (var entry in archive.Entries)
                     {
                         string norm = (entry.FullName ?? "").Replace('\\', '/');
-                        if (string.IsNullOrEmpty(norm) || norm.EndsWith("/") || norm.Contains("..") || norm.StartsWith("/"))
+                        if (string.IsNullOrEmpty(norm) || norm.EndsWith("/") || norm.StartsWith("/")
+                            || norm.Split('/').Contains(".."))
                             continue;
                         string fileName = Path.GetFileName(norm);
-                        if (string.IsNullOrEmpty(fileName)) continue;
+                        if (string.IsNullOrEmpty(fileName) || !AllowedZipEntryNames.Contains(fileName))
+                            continue;
+                        if (!seenZipNames.Add(fileName))
+                            throw new InvalidOperationException("Entrada duplicada no pacote ZIP: " + fileName);
+                        if (entry.Length < 0 || entry.Length > MaxZipEntryBytes)
+                            throw new InvalidOperationException("Arquivo dentro do ZIP excedeu o limite seguro: " + fileName);
+                        if (totalExtractedBytes + entry.Length > MaxZipTotalBytes)
+                            throw new InvalidOperationException("Tamanho total descomprimido do ZIP excedeu o limite seguro (64 MB).");
+
                         string dest = Path.Combine(extractDir, fileName);
-                        entry.ExtractToFile(dest, true);
+                        long entryBytes = 0;
+                        using (var inStream = entry.Open())
+                        using (var outStream = File.Create(dest))
+                        {
+                            byte[] copyBuf = new byte[16384];
+                            int n;
+                            while ((n = inStream.Read(copyBuf, 0, copyBuf.Length)) > 0)
+                            {
+                                entryBytes += n;
+                                totalExtractedBytes += n;
+                                if (entryBytes > MaxZipEntryBytes || totalExtractedBytes > MaxZipTotalBytes)
+                                    throw new InvalidOperationException("Descompressao ZIP excedeu o limite maximo seguro (anti zip-bomb).");
+                                outStream.Write(copyBuf, 0, n);
+                            }
+                        }
                     }
                 }
 
@@ -894,12 +1148,12 @@ namespace RunaCastInstaller
 
                     progress(62, "Instalando arquivos do RunaCast + Audio Anti-Eco...");
                     Directory.CreateDirectory(vencordDist);
-                    foreach (string f in new[] { "patcher.js", "preload.js", "renderer.js", "renderer.css", "runacast-audio.exe" })
+                    foreach (string f in new[] { "patcher.js", "preload.js", "renderer.js", "renderer.css", "runacast-audio.exe", "runacast-video.exe" })
                     {
                         string src = Path.Combine(extractDir, f);
                         if (File.Exists(src))
                         {
-                            File.Copy(src, Path.Combine(vencordDist, f), true);
+                            AsarEngine.CopyFileAtomicWithRetry(src, Path.Combine(vencordDist, f));
                         }
                     }
                     AsarEngine.WriteUtf8NoBom(Path.Combine(vencordDist, "package.json"), "{\"main\":\"patcher.js\"}\n");
@@ -975,10 +1229,42 @@ namespace RunaCastInstaller
             {
                 File.Copy(Path.Combine(extractDir, f), Path.Combine(stageDir, f), true);
             }
+            string audioSrc = Path.Combine(extractDir, "runacast-audio.exe");
+            if (File.Exists(audioSrc))
+            {
+                File.Copy(audioSrc, Path.Combine(stageDir, "runacast-audio.exe"), true);
+            }
+            string videoSrc = Path.Combine(extractDir, "runacast-video.exe");
+            if (File.Exists(videoSrc))
+            {
+                File.Copy(videoSrc, Path.Combine(stageDir, "runacast-video.exe"), true);
+            }
             AsarEngine.WriteUtf8NoBom(Path.Combine(stageDir, "package.json"), "{\"main\":\"vencordDesktopMain.js\"}\n");
 
-            if (Directory.Exists(distDir)) Directory.Delete(distDir, true);
-            Directory.Move(stageDir, distDir);
+            string backupDistDir = distDir + ".bak";
+            if (Directory.Exists(backupDistDir)) Directory.Delete(backupDistDir, true);
+            bool movedOldDist = false;
+            try
+            {
+                if (Directory.Exists(distDir))
+                {
+                    Directory.Move(distDir, backupDistDir);
+                    movedOldDist = true;
+                }
+                Directory.Move(stageDir, distDir);
+            }
+            catch
+            {
+                if (movedOldDist && !Directory.Exists(distDir) && Directory.Exists(backupDistDir))
+                {
+                    try { Directory.Move(backupDistDir, distDir); } catch { }
+                }
+                throw;
+            }
+            if (movedOldDist && Directory.Exists(backupDistDir))
+            {
+                try { Directory.Delete(backupDistDir, true); } catch { }
+            }
 
             string stateFile = Path.Combine(vesktopRoot, "state.json");
             string backupDir = Path.Combine(vesktopRoot, "runacast-backups", DateTime.Now.ToString("yyyyMMdd-HHmmss"));
@@ -1251,11 +1537,56 @@ namespace RunaCastInstaller
         {
             try
             {
-                if (Process.GetProcessesByName("Update").Length > 0) return true;
-                if (Process.GetProcessesByName("updater_bootstrap").Length > 0) return true;
+                string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                string[] discordRoots = new[]
+                {
+                    Path.Combine(localAppData, "Discord") + Path.DirectorySeparatorChar,
+                    Path.Combine(localAppData, "DiscordPTB") + Path.DirectorySeparatorChar,
+                    Path.Combine(localAppData, "DiscordCanary") + Path.DirectorySeparatorChar
+                };
+                foreach (var p in Process.GetProcessesByName("Update"))
+                {
+                    try
+                    {
+                        string path = p.MainModule != null ? p.MainModule.FileName : null;
+                        if (!string.IsNullOrEmpty(path))
+                        {
+                            foreach (string root in discordRoots)
+                            {
+                                if (path.StartsWith(root, StringComparison.OrdinalIgnoreCase))
+                                    return true;
+                            }
+                        }
+                    }
+                    catch { }
+                    finally { try { p.Dispose(); } catch { } }
+                }
+                var bootstraps = Process.GetProcessesByName("updater_bootstrap");
+                bool hasBootstrap = bootstraps.Length > 0;
+                foreach (var p in bootstraps) { try { p.Dispose(); } catch { } }
+                if (hasBootstrap) return true;
             }
             catch { }
             return false;
+        }
+
+        private static void AppendBootGuardLog(string logPath, List<string> logLines)
+        {
+            try
+            {
+                const long MaxLogBytes = 256 * 1024;
+                if (File.Exists(logPath) && new FileInfo(logPath).Length > MaxLogBytes)
+                {
+                    string rotated = logPath + ".1";
+                    try { if (File.Exists(rotated)) File.Delete(rotated); } catch { }
+                    try { File.Move(logPath, rotated); } catch { }
+                }
+                File.AppendAllText(
+                    logPath,
+                    string.Join(Environment.NewLine, logLines) + Environment.NewLine,
+                    new UTF8Encoding(false));
+            }
+            catch { }
         }
 
         private static void WaitForDiscordUpdater(int maxSeconds)
@@ -1305,18 +1636,38 @@ namespace RunaCastInstaller
             return true;
         }
 
-        internal static int RunEnsurePatch()
+        internal static int RunEnsurePatch(string branchFilter = null, int oldPid = 0)
         {
             bool createdNew = false;
             Mutex mutex = null;
             try
             {
+                string safeBranch = string.IsNullOrWhiteSpace(branchFilter)
+                    ? "All"
+                    : Regex.Replace(branchFilter.Trim(), "[^A-Za-z0-9_-]", "");
+                if (string.IsNullOrEmpty(safeBranch)) safeBranch = "All";
                 try
                 {
-                    mutex = new Mutex(true, @"Local\RunaCast_EnsurePatch_Guard", out createdNew);
+                    mutex = new Mutex(true, @"Local\RunaCast_EnsurePatch_Guard_" + safeBranch, out createdNew);
                     if (!createdNew) return 0;
                 }
                 catch (AbandonedMutexException) { }
+
+                if (oldPid > 0)
+                {
+                    for (int i = 0; i < 90; i++)
+                    {
+                        try
+                        {
+                            using (var oldProc = Process.GetProcessById(oldPid))
+                            {
+                                if (oldProc.HasExited) break;
+                            }
+                        }
+                        catch { break; }
+                        Thread.Sleep(500);
+                    }
+                }
 
                 string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
                 string vencordDist = Path.Combine(appData, "Vencord", "dist");
@@ -1363,7 +1714,7 @@ namespace RunaCastInstaller
                     log("Todos os clientes Discord ja estavam com Vencord/RunaCast integro.");
                 }
 
-                try { AsarEngine.WriteUtf8NoBom(logPath, string.Join(Environment.NewLine, logLines) + Environment.NewLine); } catch { }
+                AppendBootGuardLog(logPath, logLines);
                 return 0;
             }
             catch
@@ -1413,12 +1764,16 @@ namespace RunaCastInstaller
                 AsarEngine.WriteUtf8NoBom(Path.Combine(vesktopDir, "state.json"), "{\"maximized\":true}\n");
                 string fakeExtract = Path.Combine(tmp, "extract");
                 Directory.CreateDirectory(fakeExtract);
-                foreach (string f in new[] { "vencordDesktopMain.js", "vencordDesktopPreload.js", "vencordDesktopRenderer.js", "vencordDesktopRenderer.css" })
+                foreach (string f in new[] { "vencordDesktopMain.js", "vencordDesktopPreload.js", "vencordDesktopRenderer.js", "vencordDesktopRenderer.css", "runacast-audio.exe", "runacast-video.exe" })
                     AsarEngine.WriteUtf8NoBom(Path.Combine(fakeExtract, f), "// ok\n");
 
                 InstallVesktopWindows(vesktopDir, fakeExtract, false, true, s => Console.WriteLine("  [TEST] " + s));
                 if (!IsVesktopPointingToRunaCast(vesktopDir, Path.Combine(vesktopDir, "runacast-win-dist")))
                     throw new Exception("Self-test failed: Vesktop state.json not pointing to runacast-win-dist.");
+                if (!File.Exists(Path.Combine(vesktopDir, "runacast-win-dist", "runacast-audio.exe")))
+                    throw new Exception("Self-test failed: runacast-audio.exe was not copied into Vesktop runacast-win-dist.");
+                if (!File.Exists(Path.Combine(vesktopDir, "runacast-win-dist", "runacast-video.exe")))
+                    throw new Exception("Self-test failed: runacast-video.exe was not copied into Vesktop runacast-win-dist.");
 
                 if (!UninstallVesktopWindows(vesktopDir, s => Console.WriteLine("  [TEST] " + s)))
                     throw new Exception("Self-test failed: Vesktop uninstall returned false.");
@@ -1597,6 +1952,7 @@ namespace RunaCastInstaller
         private static readonly Color AccentPink = Color.FromArgb(244, 114, 182);
         private static readonly Color AccentGreen = Color.FromArgb(74, 222, 128);
 
+        private readonly InstallOptions _initialOptions;
         private readonly List<string> _customFolders = new List<string>();
         private List<DetectedClient> _clients = new List<DetectedClient>();
         private bool _busy;
@@ -1617,18 +1973,28 @@ namespace RunaCastInstaller
         private TextBox _txtLog;
         private Panel _logPanel;
 
-        public InstallerForm()
+        public InstallerForm(InstallOptions initialOptions = null)
         {
+            _initialOptions = initialOptions ?? new InstallOptions();
             Text = "RunaCast — Instalador Universal (Windows)";
             StartPosition = FormStartPosition.CenterScreen;
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             BackColor = BgRoot;
             ForeColor = TextPrimary;
+            AutoScaleMode = AutoScaleMode.Dpi;
             Font = new Font("Segoe UI", 9.5f);
             ClientSize = new Size(560, 565);
 
             BuildUi();
+            FormClosing += (s, e) =>
+            {
+                if (_busy)
+                {
+                    e.Cancel = true;
+                    _lblStatus.Text = "Aguarde a operacao atual concluir antes de fechar.";
+                }
+            };
             Load += (s, e) =>
             {
                 NativeMethods.TryEnableDarkTitleBar(Handle);
@@ -1748,7 +2114,7 @@ namespace RunaCastInstaller
             _chkBootGuard = new CheckBox
             {
                 Text = "Proteção extra no boot do Windows (opcional — evite se usar Kaspersky)",
-                Checked = false,
+                Checked = _initialOptions.InstallBootGuard,
                 ForeColor = TextPrimary,
                 AutoSize = true,
                 Location = new Point(12, 10)
@@ -1756,7 +2122,7 @@ namespace RunaCastInstaller
             _chkTheme = new CheckBox
             {
                 Text = "Copiar tema opcional Runa Midnight 24 (fica desativado até você ativar)",
-                Checked = true,
+                Checked = _initialOptions.InstallTheme,
                 ForeColor = TextPrimary,
                 AutoSize = true,
                 Location = new Point(12, 34)
@@ -1764,7 +2130,7 @@ namespace RunaCastInstaller
             _chkRelaunch = new CheckBox
             {
                 Text = "Abrir o Discord automaticamente ao concluir",
-                Checked = true,
+                Checked = _initialOptions.Relaunch,
                 ForeColor = TextPrimary,
                 AutoSize = true,
                 Location = new Point(12, 58)
@@ -1884,15 +2250,29 @@ namespace RunaCastInstaller
             ClientSize = new Size(560, show ? 718 : 565);
         }
 
+        private void SafeBeginInvoke(Action action)
+        {
+            try
+            {
+                if (!IsDisposed && IsHandleCreated)
+                {
+                    BeginInvoke(action);
+                }
+            }
+            catch (InvalidOperationException) { }
+        }
+
         private void AppendLog(string line)
         {
-            if (InvokeRequired) { BeginInvoke(new Action<string>(AppendLog), line); return; }
+            if (InvokeRequired) { SafeBeginInvoke(() => AppendLog(line)); return; }
+            if (IsDisposed) return;
             _txtLog.AppendText("[" + DateTime.Now.ToString("HH:mm:ss") + "] " + line + Environment.NewLine);
         }
 
         private void SetProgress(int pct, string status, Color? statusColor = null)
         {
-            if (InvokeRequired) { BeginInvoke(new Action(() => SetProgress(pct, status, statusColor))); return; }
+            if (InvokeRequired) { SafeBeginInvoke(() => SetProgress(pct, status, statusColor)); return; }
+            if (IsDisposed) return;
             _progressBar.Value = pct;
             _lblStatus.Text = status;
             _lblStatus.ForeColor = statusColor ?? TextMuted;
@@ -1914,7 +2294,12 @@ namespace RunaCastInstaller
         {
             _clients = InstallerCore.DetectAllClients(_customFolders);
             _clientsPanel.SuspendLayout();
-            _clientsPanel.Controls.Clear();
+            while (_clientsPanel.Controls.Count > 0)
+            {
+                var ctrl = _clientsPanel.Controls[0];
+                _clientsPanel.Controls.RemoveAt(0);
+                ctrl.Dispose();
+            }
 
             if (_clients.Count == 0)
             {
@@ -2058,21 +2443,22 @@ namespace RunaCastInstaller
 
         private void FetchRemoteVersionAsync()
         {
+            string baseUrl = _initialOptions.BaseUrl;
             Task.Run(() =>
             {
                 try
                 {
-                    var m = InstallerCore.FetchRemoteManifest(new InstallOptions().BaseUrl);
+                    var m = InstallerCore.FetchRemoteManifest(baseUrl);
                     string txt = "v" + m.Version + (string.IsNullOrEmpty(m.VencordVersion) ? "" : " • VC " + m.VencordVersion);
-                    BeginInvoke(new Action(() =>
+                    SafeBeginInvoke(() =>
                     {
                         _lblRemoteVer.Text = txt;
                         _lblRemoteVer.Left = Math.Max(310, 538 - _lblRemoteVer.Width);
-                    }));
+                    });
                 }
                 catch
                 {
-                    BeginInvoke(new Action(() => { _lblRemoteVer.Text = "Online"; _lblRemoteVer.Left = 490; }));
+                    SafeBeginInvoke(() => { _lblRemoteVer.Text = "Online"; _lblRemoteVer.Left = 490; });
                 }
             });
         }
@@ -2084,7 +2470,9 @@ namespace RunaCastInstaller
 
             var opts = new InstallOptions
             {
-                InstallOpenAsar = false,
+                BaseUrl = _initialOptions.BaseUrl,
+                InstallOpenAsar = _initialOptions.InstallOpenAsar,
+                ForceVesktop = _initialOptions.ForceVesktop,
                 InstallBootGuard = _chkBootGuard.Checked,
                 InstallTheme = _chkTheme.Checked,
                 Relaunch = _chkRelaunch.Checked
@@ -2099,23 +2487,23 @@ namespace RunaCastInstaller
                 try
                 {
                     InstallerCore.InstallSelected(selected, opts, (pct, msg) => SetProgress(pct, msg), AppendLog);
-                    BeginInvoke(new Action(() =>
+                    SafeBeginInvoke(() =>
                     {
                         SetProgress(100, "Pronto! RunaCast instalado com sucesso. Próximas atualizações são em 1 clique no Discord!", AccentGreen);
                         SetBusy(false);
                         RefreshClients();
-                    }));
+                    });
                 }
                 catch (Exception ex)
                 {
                     AppendLog("[ERRO] " + ex.Message);
-                    BeginInvoke(new Action(() =>
+                    SafeBeginInvoke(() =>
                     {
                         SetProgress(0, "Erro: " + ex.Message, Color.FromArgb(252, 165, 165));
                         if (!_logPanel.Visible) ToggleLogPanel();
                         SetBusy(false);
                         RefreshClients();
-                    }));
+                    });
                 }
             });
         }
@@ -2140,23 +2528,23 @@ namespace RunaCastInstaller
                 try
                 {
                     int n = InstallerCore.UninstallSelected(selected, relaunch, (pct, msg) => SetProgress(pct, msg), AppendLog);
-                    BeginInvoke(new Action(() =>
+                    SafeBeginInvoke(() =>
                     {
                         SetProgress(100, n > 0 ? "Discord restaurado ao original com sucesso!" : "Discord ja estava original.", AccentGreen);
                         SetBusy(false);
                         RefreshClients();
-                    }));
+                    });
                 }
                 catch (Exception ex)
                 {
                     AppendLog("[ERRO] " + ex.Message);
-                    BeginInvoke(new Action(() =>
+                    SafeBeginInvoke(() =>
                     {
                         SetProgress(0, "Erro ao restaurar: " + ex.Message, Color.FromArgb(252, 165, 165));
                         if (!_logPanel.Visible) ToggleLogPanel();
                         SetBusy(false);
                         RefreshClients();
-                    }));
+                    });
                 }
             });
         }
@@ -2167,12 +2555,14 @@ namespace RunaCastInstaller
         [STAThread]
         private static int Main(string[] args)
         {
-            NativeMethods.SetProcessDPIAware();
+            NativeMethods.TryEnablePerMonitorV2Dpi();
 
             bool silent = false;
             bool uninstall = false;
             bool selfTest = false;
             bool ensurePatch = false;
+            string ensureBranch = null;
+            int ensureOldPid = 0;
             var opts = new InstallOptions();
 
             foreach (string raw in args)
@@ -2180,6 +2570,8 @@ namespace RunaCastInstaller
                 string a = (raw ?? "").Trim();
                 if (a.Equals("--self-test", StringComparison.OrdinalIgnoreCase)) selfTest = true;
                 else if (a.Equals("--ensure-patch", StringComparison.OrdinalIgnoreCase)) ensurePatch = true;
+                else if (a.StartsWith("--branch=", StringComparison.OrdinalIgnoreCase)) ensureBranch = a.Substring("--branch=".Length).Trim();
+                else if (a.StartsWith("--old-pid=", StringComparison.OrdinalIgnoreCase)) int.TryParse(a.Substring("--old-pid=".Length).Trim(), out ensureOldPid);
                 else if (a.Equals("--silent", StringComparison.OrdinalIgnoreCase) || a.Equals("/S", StringComparison.OrdinalIgnoreCase)) silent = true;
                 else if (a.Equals("--uninstall", StringComparison.OrdinalIgnoreCase) || a.Equals("/U", StringComparison.OrdinalIgnoreCase)) uninstall = true;
                 else if (a.Equals("--with-openasar", StringComparison.OrdinalIgnoreCase)) opts.InstallOpenAsar = true;
@@ -2188,7 +2580,20 @@ namespace RunaCastInstaller
                 else if (a.Equals("--no-boot-guard", StringComparison.OrdinalIgnoreCase)) opts.InstallBootGuard = false;
                 else if (a.Equals("--no-theme", StringComparison.OrdinalIgnoreCase)) opts.InstallTheme = false;
                 else if (a.Equals("--no-relaunch", StringComparison.OrdinalIgnoreCase)) opts.Relaunch = false;
-                else if (a.StartsWith("--base-url=", StringComparison.OrdinalIgnoreCase)) opts.BaseUrl = a.Substring("--base-url=".Length).Trim();
+                else if (a.StartsWith("--base-url=", StringComparison.OrdinalIgnoreCase))
+                {
+                    string candidate = a.Substring("--base-url=".Length).Trim().TrimEnd('/');
+                    try
+                    {
+                        InstallerCore.ValidateAllowedHttpsUri(candidate);
+                    }
+                    catch (Exception ex)
+                    {
+                        Console.Error.WriteLine("[ERRO] --base-url invalido: " + ex.Message);
+                        return 1;
+                    }
+                    opts.BaseUrl = candidate;
+                }
             }
 
             if (selfTest)
@@ -2198,7 +2603,7 @@ namespace RunaCastInstaller
 
             if (ensurePatch)
             {
-                return InstallerCore.RunEnsurePatch();
+                return InstallerCore.RunEnsurePatch(ensureBranch, ensureOldPid);
             }
 
             if (silent)
@@ -2225,7 +2630,7 @@ namespace RunaCastInstaller
 
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new InstallerForm());
+            Application.Run(new InstallerForm(opts));
             return 0;
         }
     }

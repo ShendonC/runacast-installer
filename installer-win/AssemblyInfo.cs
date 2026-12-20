@@ -6,6 +6,6 @@ using System.Runtime.InteropServices;
 [assembly: AssemblyCompany("RunaCast Project")]
 [assembly: AssemblyProduct("RunaCast Installer")]
 [assembly: AssemblyCopyright("Copyright (c) 2026 RunaCast Project")]
-[assembly: AssemblyVersion("2.2.0.0")]
-[assembly: AssemblyFileVersion("2.2.0.0")]
+[assembly: AssemblyVersion("2.3.0.0")]
+[assembly: AssemblyFileVersion("2.3.0.0")]
 [assembly: ComVisible(false)]
